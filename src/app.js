@@ -93,6 +93,16 @@ export function createApp({ provider, store, config }) {
   app.get("/mcp", mcpAuth, handleMcp);
   app.delete("/mcp", mcpAuth, handleMcp);
 
+  // Glama connector ownership proof: public, no auth, no redirects.
+  // Glama re-checks this daily, so it stays. Serves the claim token
+  // Glama issued for the application-tracker-mcp listing.
+  app.get("/mcp/.well-known/glama.json", (_req, res) => {
+    res.json({
+      $schema: "https://glama.ai/mcp/schemas/connector.json",
+      claim: "glama_claim_uF3FjLE1zuYh_RpJbbSoKBAlT_Y_64cx",
+    });
+  });
+
   app.get("/health", (_req, res) =>
     res.json({ ok: true, service: "application-tracker-mcp", version: "1.1.0" }),
   );
