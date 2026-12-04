@@ -213,11 +213,28 @@ that shape; the write tools may not be available there.
 
 ## Security notes and known limitations
 
-- **No server-side token revocation list.** Access tokens expire after 1
-  hour; refresh tokens after 30 days and rotate on each use. A stolen
-  refresh token stays usable until expiry unless `OAUTH_JWT_SECRET` is
-  rotated (rotating it invalidates every token immediately). A Firestore-
-  backed revocation list can be added later if needed.
+- **Refresh tokens can be revoked.** Revoked refresh-token ids live in
+  a Firestore denylist (`oauthRevocations` collection); exchanging a
+  revoked token fails, and each rotation invalidates the previous token,
+  so a stolen refresh token dies the moment the legitimate client refreshes
+  (or the moment it is revoked via `POST /revoke`). Access tokens expire
+  after 1 hour and cannot be revoked — they are short-lived by design. A
+  Firestore TTL policy on `oauthRevocations.expiresAt` is recommended so
+  expired entries delete themselves. Rotating `OAUTH_JWT_SECRET` still
+  invalidates every token immediately.
+- **The consent page names the client.** The authorize page shows the
+  requesting app's registered name and the redirect host it will send you
+  back to, and warns when that host is not Claude, ChatGPT, or localhost.
+  Sign-in stays disabled until you tick a checkbox confirming the app
+  may read, add, update, and delete your applications.
+- **Rate limiting:** the SDK's auth router rate-limits its endpoints, and
+  `/oauth/complete` has its own limiter (30 per 15 min per IP). The MCP
+  endpoint is limited to 300 requests per 15 min per user (keyed on the
+  verified uid, after bearer auth).
+- **Security headers:** every response carries `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
+  `Content-Security-Policy: frame-ancestors 'none'`; the authorize page
+  adds a tighter CSP for the Firebase sign-in scripts it loads.
 - **Authorization codes are single-use in-memory.** A replayed code is
   rejected if it hits the same instance; the 5-minute expiry bounds the
   residual risk across instances.
@@ -226,12 +243,16 @@ that shape; the write tools may not be available there.
   check the document exists under that uid first, so a cross-user write
   fails as "not found" and never leaks or modifies the other user's data.
   Input is validated with zod strict schemas (unknown fields rejected,
-  status must be a known pipeline status). There are no bulk operations.
+  status must be a known pipeline status). Application ids are validated
+  before they reach Firestore — a malformed id (empty, or containing
+  `/`) is answered "not found", never a Firestore error. There are no bulk operations.
   The service account's IAM role must be `roles/datastore.user` for
   writes to work at all — with the old `roles/datastore.viewer` every
   write fails with permission denied.
 - **Rate limiting:** the SDK's auth router rate-limits its endpoints, and
-  `/oauth/complete` has its own limiter (30 per 15 min per IP).
+  `/oauth/complete` has its own limiter (30 per 15 min per IP). The MCP
+  endpoint is limited to 300 requests per 15 min per user (keyed on the
+  verified uid, after bearer auth).
 - **Streaming:** the MCP endpoint uses Streamable HTTP. It runs on Azure
   App Service (Free F1 tier, plain Node), which serves it directly.
 - **CORS:** the MCP endpoint is called server-to-server by Claude/ChatGPT
