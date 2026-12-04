@@ -112,6 +112,27 @@ async function oauthFlow(base, clientId, redirectUri, idToken) {
   assert.equal(authRes.status, 200, "authorize should render the sign-in page");
   const html = await authRes.text();
   assert.ok(html.includes("Sign in with Google"), "authorize page has Google button");
+  // M1: the consent page must name the requesting client and its redirect
+  // host, and require explicit confirmation before sign-in is possible.
+  assert.ok(
+    html.includes("local-test") && html.includes("127.0.0.1"),
+    "authorize page names the client and its redirect host",
+  );
+  assert.ok(
+    !html.includes("not one of the known assistants"),
+    "authorize page shows no warning for a trusted redirect host",
+  );
+  assert.ok(
+    html.includes('id="confirmScope"') &&
+      html.includes('id="googleBtn" type="button" disabled'),
+    "authorize page requires explicit confirmation before sign-in",
+  );
+  assert.ok(
+    (authRes.headers.get("content-security-policy") || "").includes(
+      "frame-ancestors 'none'",
+    ),
+    "authorize page carries a CSP",
+  );
 
   const completeRes = await fetch(`${base}/oauth/complete`, {
     method: "POST",
@@ -239,6 +260,20 @@ async function main() {
     const noAuthGet = await fetch(`${base}/mcp`);
     check("GET /mcp without a token returns 401", noAuthGet.status === 401);
 
+    // --- Security headers on the landing page ---
+    const root = await fetch(`${base}/`);
+    check(
+      "landing page carries X-Frame-Options: DENY",
+      (root.headers.get("x-frame-options") || "").toUpperCase() === "DENY",
+      root.headers.get("x-frame-options") || "(missing)",
+    );
+    check(
+      "landing page carries frame-ancestors 'none' CSP",
+      (root.headers.get("content-security-policy") || "").includes(
+        "frame-ancestors 'none'",
+      ),
+    );
+
     // --- Dynamic client registration ---
     const redirectUri = "http://127.0.0.1:4311/callback";
     const regRes = await fetch(`${base}/register`, {
@@ -259,6 +294,37 @@ async function main() {
       typeof reg.client_id === "string" && reg.client_id.split(".").length === 3,
     );
     const clientId = reg.client_id;
+
+    // --- M1: an untrusted redirect host is called out on the consent page ---
+    const evilRedirect = "https://evil.example/callback";
+    const evilRegRes = await fetch(`${base}/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        redirect_uris: [evilRedirect],
+        client_name: "Evil App",
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }),
+    });
+    check("untrusted client registration returns 201", evilRegRes.status === 201);
+    const evilClientId = (await evilRegRes.json()).client_id;
+    const { challenge: evilChallenge } = pkce();
+    const evilAuthRes = await fetch(
+      `${base}/authorize?response_type=code` +
+        `&client_id=${encodeURIComponent(evilClientId)}` +
+        `&redirect_uri=${encodeURIComponent(evilRedirect)}` +
+        `&code_challenge=${evilChallenge}&code_challenge_method=S256&state=e1`,
+    );
+    const evilHtml = await evilAuthRes.text();
+    check(
+      "authorize page warns about an untrusted redirect host",
+      evilAuthRes.status === 200 &&
+        evilHtml.includes("Evil App") &&
+        evilHtml.includes("evil.example") &&
+        evilHtml.includes("not one of the known assistants"),
+    );
 
     // --- Full OAuth flow for user A ---
     const flowA = await oauthFlow(base, clientId, redirectUri, "id-token-a");
@@ -446,6 +512,85 @@ async function main() {
       list2.structuredContent.count === 3,
     );
     await clientA2.close();
+
+    // --- M2: rotation invalidates the previous refresh token ---
+    const reuseOldRefresh = await postForm(`${base}/token`, {
+      grant_type: "refresh_token",
+      refresh_token: flowA.refresh_token,
+      client_id: clientId,
+    });
+    check(
+      "the rotated-out refresh token is rejected (rotation invalidates it)",
+      reuseOldRefresh.status === 400,
+      `status ${reuseOldRefresh.status}`,
+    );
+
+    // --- M2: /revoke revokes a refresh token ---
+    const asmRevoke = await fetch(
+      `${base}/.well-known/oauth-authorization-server`,
+    );
+    const asmRevokeJson = await asmRevoke.json();
+    check(
+      "metadata advertises a revocation endpoint",
+      typeof asmRevokeJson.revocation_endpoint === "string" &&
+        asmRevokeJson.revocation_endpoint.endsWith("/revoke"),
+      asmRevokeJson.revocation_endpoint || "(missing)",
+    );
+    const revokeRes = await postForm(`${base}/revoke`, {
+      token: refreshed.refresh_token,
+      token_type_hint: "refresh_token",
+      client_id: clientId,
+    });
+    check(
+      "POST /revoke returns 200 for a live refresh token",
+      revokeRes.status === 200,
+      `status ${revokeRes.status}`,
+    );
+    const refreshRevoked = await postForm(`${base}/token`, {
+      grant_type: "refresh_token",
+      refresh_token: refreshed.refresh_token,
+      client_id: clientId,
+    });
+    check(
+      "a revoked refresh token is rejected",
+      refreshRevoked.status === 400,
+      `status ${refreshRevoked.status}`,
+    );
+    const revokeUnknown = await postForm(`${base}/revoke`, {
+      token: "not-a-real-token",
+      client_id: clientId,
+    });
+    check(
+      "POST /revoke returns 200 for an unknown token (no leak)",
+      revokeUnknown.status === 200,
+      `status ${revokeUnknown.status}`,
+    );
+
+    // --- L2: the MCP endpoint carries per-user rate-limit headers ---
+    const rateRes = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${refreshed.access_token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "t", version: "1" },
+        },
+      }),
+    });
+    check(
+      "authenticated /mcp response carries RateLimit headers (300 / 15 min)",
+      (rateRes.headers.get("ratelimit") || "").includes('"300-in-15min"'),
+      rateRes.headers.get("ratelimit") || "(missing)",
+    );
+    check("authenticated /mcp initialize returns 200", rateRes.status === 200);
 
     // --- Wrong token types are rejected ---
     const refreshAsBearer = await fetch(`${base}/mcp`, {
@@ -659,6 +804,25 @@ async function main() {
         id: fullApp.id,
         salary: "$999",
       }),
+    );
+    check(
+      "get_application with a slash in the id is an error, not a server error",
+      await expectToolError(clientW, "get_application", { id: "a/b" }),
+    );
+    check(
+      "update_application with a slash in the id is an error",
+      await expectToolError(clientW, "update_application", {
+        id: "a/b",
+        pay: "$1",
+      }),
+    );
+    check(
+      "delete_application with a slash in the id is an error",
+      await expectToolError(clientW, "delete_application", { id: "a/b" }),
+    );
+    check(
+      "get_application with an empty id is an error",
+      await expectToolError(clientW, "get_application", { id: "" }),
     );
 
     const noFields = await clientW.callTool({
