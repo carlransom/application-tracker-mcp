@@ -1,5 +1,5 @@
 import express from "express";
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
@@ -19,8 +19,22 @@ export function createApp({ provider, store, config }) {
     host: "0.0.0.0",
     allowedHosts: [publicHost, "localhost", "127.0.0.1"],
   });
-  app.use(express.json({ limit: "1mb" }));
+  // NOTE: createMcpExpressApp already applies express.json() (default
+  // 100 KB limit) — do not add a second JSON parser here; the first one
+  // wins and a second limit setting would be dead code.
   app.use(express.urlencoded({ extended: false }));
+
+  // Security headers on every response. The authorize page sets its own
+  // fuller CSP (it loads the Firebase SDK from gstatic); the global CSP
+  // here only forbids framing, which every response wants. X-Frame-Options
+  // DENY is the belt to the CSP's braces.
+  app.use((req, res, next) => {
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    next();
+  });
 
   // OAuth 2.1 authorization server: /authorize, /token, /register, /revoke
   // plus /.well-known/oauth-authorization-server and
@@ -65,6 +79,22 @@ export function createApp({ provider, store, config }) {
     resourceMetadataUrl: `${baseUrl}/.well-known/oauth-protected-resource/mcp`,
     expectedResource: new URL(mcpResourceUrl),
   });
+  // Rate-limit the MCP endpoint per user (300 requests / 15 min). The
+  // limiter runs AFTER bearer auth so it can key on the verified uid —
+  // one stolen token cannot burn another user's budget, and a flood of
+  // unauthenticated requests is answered 401 by the auth check before it
+  // ever reaches Firestore. trustProxy validation is off: the key is the
+  // uid, not the client IP, so proxy headers are irrelevant here.
+  const mcpLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 300,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    validate: { trustProxy: false },
+    // The IP fallback must go through ipKeyGenerator: a raw req.ip lets
+    // IPv6 callers dodge the limit by varying their address.
+    keyGenerator: (req) => req.auth?.extra?.uid || ipKeyGenerator(req.ip),
+  });
   const handleMcp = async (req, res) => {
     try {
       const uid = req.auth?.extra?.uid;
@@ -89,9 +119,9 @@ export function createApp({ provider, store, config }) {
       }
     }
   };
-  app.post("/mcp", mcpAuth, handleMcp);
-  app.get("/mcp", mcpAuth, handleMcp);
-  app.delete("/mcp", mcpAuth, handleMcp);
+  app.post("/mcp", mcpAuth, mcpLimiter, handleMcp);
+  app.get("/mcp", mcpAuth, mcpLimiter, handleMcp);
+  app.delete("/mcp", mcpAuth, mcpLimiter, handleMcp);
 
   // Glama connector ownership proof: public, no auth, no redirects.
   // Glama re-checks this daily, so it stays. Serves the claim token

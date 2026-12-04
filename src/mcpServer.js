@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { STATUSES } from "./config.js";
+import { isValidApplicationId } from "./store.js";
 
 // Read AND write tools. Every tool is bound to the uid from the verified
 // OAuth access token — a caller can only ever touch their own applications
@@ -166,6 +167,11 @@ export function createMcpServer(uid, store) {
       annotations: READ_ONLY,
     },
     async ({ id }) => {
+      // A malformed id (empty, or containing "/") can never match a real
+      // document — answer "not found", exactly like a nonexistent id, so
+      // no Firestore error text ever reaches the caller. The store
+      // enforces the same check as defense-in-depth.
+      if (!isValidApplicationId(id)) return notFoundResult(id);
       const application = await store.getApplication(uid, id);
       if (!application) {
         return {
@@ -271,6 +277,7 @@ export function createMcpServer(uid, store) {
       annotations: WRITE,
     },
     async ({ id, ...fields }) => {
+      if (!isValidApplicationId(id)) return notFoundResult(id);
       // Strip absent fields so only provided values change. Empty strings
       // are real values (e.g. clearing notes) and are kept.
       const patch = {};
@@ -310,6 +317,7 @@ export function createMcpServer(uid, store) {
       annotations: DESTRUCTIVE_WRITE,
     },
     async ({ id }) => {
+      if (!isValidApplicationId(id)) return notFoundResult(id);
       const deleted = await store.deleteApplication(uid, id);
       if (!deleted) return notFoundResult(id);
       return textResult(`Deleted application "${id}".`, {

@@ -10,18 +10,23 @@ import {
   newJti,
 } from "./tokens.js";
 import { authorizePageHtml } from "./authorizePage.js";
+import { createMemoryRevocationStore } from "./store.js";
 
 // OAuth 2.1 authorization-code flow with PKCE, per the MCP spec for remote
 // servers. Implemented on the MCP TypeScript SDK's OAuthServerProvider
 // interface, so the SDK's mcpAuthRouter provides /authorize, /token,
 // /register, /revoke and the discovery metadata endpoints.
 //
-// STATELESS BY DESIGN: client registrations, authorization codes, access
-// tokens and refresh tokens are all signed JWTs (HS256, OAUTH_JWT_SECRET).
-// The server keeps no per-client state, so it works across Azure Functions
-// instances with no shared storage. The one exception is a small in-memory
-// set of used authorization-code ids, which is defense-in-depth for
-// single-use codes (a replayed code is still only valid for 5 minutes).
+// STATELESS BY DESIGN, with one deliberate exception: client
+// registrations, authorization codes, access tokens and refresh tokens are
+// all signed JWTs (HS256, OAUTH_JWT_SECRET), so the server keeps no
+// per-client state and works across Azure Functions instances with no
+// shared storage. The exceptions are small in-memory sets (used
+// authorization-code ids) and the refresh-token revocation denylist —
+// the denylist is Firestore-backed in production (see store.js), so a
+// revoked refresh token stays revoked on every instance. The one
+// remaining in-memory set is defense-in-depth for single-use codes (a
+// replayed code is still only valid for 5 minutes).
 //
 // Access tokens carry the user's Firebase uid in `sub`. Every Firestore
 // read is scoped to users/{uid}/applications for that uid, and the uid is
@@ -88,6 +93,11 @@ export class TrackerOAuthProvider {
     accessTokenTtlSeconds = 3600,
     refreshTokenTtlSeconds = 30 * 24 * 3600,
     authCodeTtlSeconds = 300,
+    // Denylist of revoked refresh-token JTIs. Defaults to an in-memory
+    // store (fine for local tests); production wires the Firestore-backed
+    // one from store.js so revocations survive restarts and work across
+    // instances. Must implement revoke(jti, expiresAtMs) / isRevoked(jti).
+    revocationStore = createMemoryRevocationStore(),
   }) {
     if (!jwtSecret || jwtSecret.length < 32) {
       throw new Error("OAUTH_JWT_SECRET must be set and at least 32 characters");
@@ -103,6 +113,7 @@ export class TrackerOAuthProvider {
     this.accessTokenTtlSeconds = accessTokenTtlSeconds;
     this.refreshTokenTtlSeconds = refreshTokenTtlSeconds;
     this.authCodeTtlSeconds = authCodeTtlSeconds;
+    this.revocationStore = revocationStore;
     this.clientsStore = new JwtClientsStore(jwtSecret);
     this.usedCodes = new Map(); // jti -> expiry ms
   }
@@ -123,6 +134,7 @@ export class TrackerOAuthProvider {
     this.assertResource(params.resource);
     const html = authorizePageHtml({
       clientId: client.client_id,
+      clientName: client.client_name,
       redirectUri: params.redirectUri,
       codeChallenge: params.codeChallenge,
       codeChallengeMethod: "S256",
@@ -130,10 +142,27 @@ export class TrackerOAuthProvider {
       scopes: params.scopes || [],
       firebaseWeb: this.firebaseWeb,
     });
+    // The authorize page loads the Firebase Auth SDK from gstatic and runs
+    // inline script, and talks to Google's Identity Toolkit endpoints.
+    // Frame it with nothing (no clickjacking the consent screen) and keep
+    // the script/style sources tight.
+    const csp = [
+      "default-src 'none'",
+      "script-src 'self' 'unsafe-inline' https://www.gstatic.com",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data:",
+      "connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com",
+      `frame-src https://${this.firebaseWeb.authDomain}`,
+      "object-src 'none'",
+      "base-uri 'none'",
+      "frame-ancestors 'none'",
+      "form-action 'self'",
+    ].join("; ");
     res
       .status(200)
       .setHeader("Content-Type", "text/html; charset=utf-8")
       .setHeader("Cache-Control", "no-store")
+      .setHeader("Content-Security-Policy", csp)
       .send(html);
   }
 
@@ -256,14 +285,63 @@ export class TrackerOAuthProvider {
     if (payload.client_id !== client.client_id) {
       throw new InvalidGrantError("Refresh token was not issued to this client");
     }
+    // A revoked refresh token stays revoked, even though its signature is
+    // still valid. Fail closed if the denylist itself is unreachable.
+    if (payload.jti && (await this.revocationStore.isRevoked(payload.jti))) {
+      throw new InvalidGrantError("Refresh token has been revoked");
+    }
     const scope =
       scopes && scopes.length ? scopes.join(" ") : payload.scope || "";
-    return this.issueTokens(
+    const tokens = await this.issueTokens(
       payload.sub,
       client.client_id,
       scope,
       payload.resource,
     );
+    // Rotation invalidates the previous token: the old refresh token can
+    // never be used again. Revoke after issuing so a failure here does not
+    // strand the client — the new tokens are already in hand, and a missed
+    // revocation is logged, not silently swallowed.
+    if (payload.jti) {
+      const expiresAtMs =
+        typeof payload.exp === "number"
+          ? payload.exp * 1000
+          : Date.now() + this.refreshTokenTtlSeconds * 1000;
+      try {
+        await this.revocationStore.revoke(payload.jti, expiresAtMs);
+      } catch (err) {
+        console.error(
+          "Failed to revoke rotated refresh token:",
+          err?.message || err,
+        );
+      }
+    }
+    return tokens;
+  }
+
+  // RFC 7009 token revocation. The SDK only advertises /revoke when this
+  // method exists. A refresh token is added to the denylist, so it can
+  // never be exchanged again. Access tokens are short-lived (1 hour),
+  // carry no jti, and cannot be revoked — they expire on their own, so
+  // revoking one is a successful no-op. Unknown, expired, or
+  // other-client tokens are also a successful no-op (RFC 7009: the
+  // endpoint must not leak whether a token was valid).
+  async revokeToken(client, { token }) {
+    if (!token || typeof token !== "string") return;
+    let payload;
+    try {
+      payload = await verifyJwt(this.jwtSecret, token);
+    } catch {
+      return;
+    }
+    if (payload.client_id !== client.client_id) return;
+    if (payload.typ === "refresh" && payload.jti) {
+      const expiresAtMs =
+        typeof payload.exp === "number"
+          ? payload.exp * 1000
+          : Date.now() + this.refreshTokenTtlSeconds * 1000;
+      await this.revocationStore.revoke(payload.jti, expiresAtMs);
+    }
   }
 
   async issueTokens(uid, clientId, scope, resource) {

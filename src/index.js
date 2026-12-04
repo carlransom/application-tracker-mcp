@@ -1,7 +1,7 @@
 import { config, REQUIRED_ENV } from "./config.js";
 import { getAuth } from "firebase-admin/auth";
 import { TrackerOAuthProvider } from "./authProvider.js";
-import { createFirestoreStore, getAdmin } from "./store.js";
+import { createFirestoreStore, createFirestoreRevocationStore, getAdmin } from "./store.js";
 import { createApp } from "./app.js";
 
 // Entry point. Runs as a plain Node HTTP server — locally, under Azure
@@ -42,6 +42,11 @@ const provider = new TrackerOAuthProvider({
   accessTokenTtlSeconds: config.accessTokenTtlSeconds,
   refreshTokenTtlSeconds: config.refreshTokenTtlSeconds,
   authCodeTtlSeconds: config.authCodeTtlSeconds,
+  // Firestore-backed denylist of revoked refresh tokens (collection
+  // `oauthRevocations`); the service account's roles/datastore.user covers
+  // it. The factory is lazy — it only touches Firestore when a token is
+  // revoked or checked.
+  revocationStore: createFirestoreRevocationStore(),
 });
 
 const store = createFirestoreStore();

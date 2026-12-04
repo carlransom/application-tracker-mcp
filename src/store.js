@@ -61,6 +61,14 @@ function byAppliedDesc(a, b) {
   return String(a.company).localeCompare(String(b.company));
 }
 
+// Firestore document ids cannot contain "/". A caller-supplied id with a
+// slash (or an empty id) makes Firestore throw an "Invalid document
+// reference" error; validating up front keeps that internal error text from
+// ever reaching a caller — a bad id is treated exactly like a missing one.
+export function isValidApplicationId(id) {
+  return typeof id === "string" && id.length > 0 && !id.includes("/");
+}
+
 function clampLimit(limit, fallback, max) {
   const n = Number(limit);
   if (!Number.isFinite(n) || n < 1) return fallback;
@@ -106,6 +114,7 @@ export function createFirestoreStore() {
     },
 
     async getApplication(uid, id) {
+      if (!isValidApplicationId(id)) return null;
       const doc = await appsCol(uid).doc(String(id)).get();
       return doc.exists ? normalize(doc) : null;
     },
@@ -158,6 +167,7 @@ export function createFirestoreStore() {
     // or null when no application with that id exists under this uid —
     // updating a nonexistent id is an error, never a create.
     async updateApplication(uid, id, patch) {
+      if (!isValidApplicationId(id)) return null;
       const ref = appsCol(uid).doc(String(id));
       const snap = await ref.get();
       if (!snap.exists) return null;
@@ -175,10 +185,69 @@ export function createFirestoreStore() {
     // Deletes one application. Returns true when something was deleted,
     // false when no application with that id exists under this uid.
     async deleteApplication(uid, id) {
+      if (!isValidApplicationId(id)) return false;
       const ref = appsCol(uid).doc(String(id));
       const snap = await ref.get();
       if (!snap.exists) return false;
       await ref.delete();
+      return true;
+    },
+  };
+}
+
+// Refresh-token revocation (denylist of revoked refresh-token JTIs).
+// A revoked JTI stays unusable even though the JWT signature is still
+// valid. Entries only need to live until the token's own expiry, so
+// `expiresAt` is stored as a Firestore Timestamp — enable a Firestore TTL
+// policy on `oauthRevocations.expiresAt` in the console and expired
+// entries delete themselves. Both implementations share the interface:
+//   revoke(jti, expiresAtMs) — mark a refresh token revoked
+//   isRevoked(jti) — true when the JTI is on the denylist and unexpired
+export function createFirestoreRevocationStore() {
+  const col = () => getFirestore(getAdmin()).collection("oauthRevocations");
+  return {
+    kind: "firestore",
+
+    async revoke(jti, expiresAtMs) {
+      await col()
+        .doc(jti)
+        .set({
+          revokedAt: admin.firestore.Timestamp.now(),
+          expiresAt: admin.firestore.Timestamp.fromMillis(expiresAtMs),
+        });
+    },
+
+    async isRevoked(jti) {
+      const doc = await col().doc(jti).get();
+      if (!doc.exists) return false;
+      const expiresAt = doc.data().expiresAt;
+      const expiresAtMs =
+        typeof expiresAt?.toMillis === "function"
+          ? expiresAt.toMillis()
+          : Number(expiresAt);
+      // A denylist entry past the token's own expiry is dead weight: the
+      // JWT itself is expired, so the token is unusable either way.
+      return Number.isFinite(expiresAtMs) ? expiresAtMs > Date.now() : true;
+    },
+  };
+}
+
+export function createMemoryRevocationStore() {
+  const revoked = new Map(); // jti -> expiresAt ms
+  return {
+    kind: "memory",
+
+    async revoke(jti, expiresAtMs) {
+      revoked.set(jti, expiresAtMs);
+    },
+
+    async isRevoked(jti) {
+      const expiresAtMs = revoked.get(jti);
+      if (expiresAtMs === undefined) return false;
+      if (expiresAtMs <= Date.now()) {
+        revoked.delete(jti);
+        return false;
+      }
       return true;
     },
   };
